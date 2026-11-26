@@ -25,6 +25,7 @@ class Category extends Model
         'meta_description',
         'meta_article_tag',
         'status',
+        'sort_order',
         'is_deleted'
     ];
 

@@ -22,7 +22,8 @@ class JobCategory extends Model
         'meta_keywords',
         'meta_description',
         'meta_article_tags',
-        'status'
+        'status',
+        'sort_order'
     ];
 
     public function exams()
