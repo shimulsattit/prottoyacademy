@@ -7,6 +7,7 @@ use App\Models\Category;
 use App\Models\JobCategory;
 use App\Models\Question;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 
 class ContentController extends Controller
 {
@@ -92,46 +93,99 @@ class ContentController extends Controller
     }
 
     /**
+     * Active-question totals, cached for 10 minutes.
+     *
+     * ['categories' => [categoryId => total incl. descendants],
+     *  'jobs'       => [jobCategoryId => total]]
+     *
+     * Same semantics as Category::totalQuestionsCount(). Computed with
+     * two GROUP BY queries plus one O(n) bottom-up pass over the
+     * category tree — no per-category queries and no recursive walk.
+     * The cache is cleared whenever a question, category or job
+     * category is saved/deleted (see the booted() hooks in those
+     * models); worst case it goes stale for at most 10 minutes.
+     * Questions linked only through a job category (category_id NULL)
+     * are not counted on categories; they are counted on the job
+     * category itself.
+     */
+    protected function questionCounts(): array
+    {
+        return Cache::remember(
+            'content:question-counts:v1',
+            600,
+            function () {
+                $direct = Question::where('status', 1)
+                    ->whereNotNull('category_id')
+                    ->selectRaw('category_id, COUNT(*) as total')
+                    ->groupBy('category_id')
+                    ->pluck('total', 'category_id');
+
+                $jobCounts = Question::where('status', 1)
+                    ->whereNotNull('job_category_id')
+                    ->selectRaw('job_category_id, COUNT(*) as total')
+                    ->groupBy('job_category_id')
+                    ->pluck('total', 'job_category_id');
+
+                // Children map: parentId => [childId, ...].
+                $children = [];
+                $allIds = [];
+                foreach (
+                    Category::select('id', 'parent_id')->get()
+                    as $category
+                ) {
+                    $allIds[] = $category->id;
+                    $children[$category->parent_id ?? 0][] = $category->id;
+                }
+
+                // Post-order traversal (children before parents) in a
+                // single pass: visit every node once, O(n).
+                $totals = [];
+                foreach ($allIds as $id) {
+                    $totals[$id] = (int) ($direct[$id] ?? 0);
+                }
+                $order = [];
+                $stack = $children[0] ?? [];
+                while (!empty($stack)) {
+                    $id = array_pop($stack);
+                    $order[] = $id;
+                    foreach ($children[$id] ?? [] as $childId) {
+                        $stack[] = $childId;
+                    }
+                }
+                foreach (array_reverse($order) as $id) {
+                    foreach ($children[$id] ?? [] as $childId) {
+                        $totals[$id] += $totals[$childId] ?? 0;
+                    }
+                }
+                // Categories unreachable from a null parent (orphan
+                // parent_id) still get their own direct total above.
+                foreach ($allIds as $id) {
+                    if (!isset($totals[$id])) {
+                        $totals[$id] = (int) ($direct[$id] ?? 0);
+                    }
+                }
+
+                return [
+                    'categories' => $totals,
+                    'jobs' => $jobCounts->map(
+                        fn ($total) => (int) $total
+                    )->all(),
+                ];
+            }
+        );
+    }
+
+    /**
      * Attach `total_questions` (active questions in the category and all
      * of its descendants) to each category in $categories.
-     *
-     * Same semantics as Category::totalQuestionsCount(), but computed with
-     * two grouped queries instead of one query per category, so a list of
-     * 68 sub-categories does not trigger hundreds of queries.
-     * Questions linked only through a job category (category_id NULL) are
-     * not counted here; they are counted on the job category itself.
      */
     protected function attachCategoryQuestionCounts($categories): void
     {
-        $direct = Question::where('status', 1)
-            ->whereNotNull('category_id')
-            ->selectRaw('category_id, COUNT(*) as total')
-            ->groupBy('category_id')
-            ->pluck('total', 'category_id');
-
-        // parent_id map for every category, to resolve descendants.
-        $parents = Category::select('id', 'parent_id')->get()
-            ->pluck('parent_id', 'id');
-
-        $memo = [];
-
-        $descendantTotal = function ($id) use (&$descendantTotal, &$memo, $parents, $direct) {
-            if (isset($memo[$id])) {
-                return $memo[$id];
-            }
-            $total = (int) ($direct[$id] ?? 0);
-            foreach ($parents as $childId => $parentId) {
-                if ($parentId == $id) {
-                    $total += $descendantTotal($childId);
-                }
-            }
-            return $memo[$id] = $total;
-        };
-
+        $totals = $this->questionCounts()['categories'];
         foreach ($categories as $category) {
             $category->setAttribute(
                 'total_questions',
-                $descendantTotal($category->id)
+                (int) ($totals[$category->id] ?? 0)
             );
         }
     }
@@ -143,16 +197,11 @@ class ContentController extends Controller
      */
     protected function attachJobQuestionCounts($jobCategories): void
     {
-        $counts = Question::where('status', 1)
-            ->whereNotNull('job_category_id')
-            ->selectRaw('job_category_id, COUNT(*) as total')
-            ->groupBy('job_category_id')
-            ->pluck('total', 'job_category_id');
-
+        $totals = $this->questionCounts()['jobs'];
         foreach ($jobCategories as $job) {
             $job->setAttribute(
                 'total_questions',
-                (int) ($counts[$job->id] ?? 0)
+                (int) ($totals[$job->id] ?? 0)
             );
         }
     }

@@ -5,10 +5,18 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Support\Facades\Cache;
 
 class Question extends Model
 {
     use HasFactory, SoftDeletes;
+
+    protected static function booted(): void
+    {
+        // Keep the API's cached question totals fresh.
+        static::saved(fn () => Cache::forget('content:question-counts:v1'));
+        static::deleted(fn () => Cache::forget('content:question-counts:v1'));
+    }
 
     protected $fillable = [
         'admin_id',
